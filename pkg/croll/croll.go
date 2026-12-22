@@ -4,10 +4,13 @@
 package croll
 
 import (
+	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // one ip packet per call, no framing. writes are never concurrent with each
@@ -34,28 +37,59 @@ type Offload struct {
 	IPv6       bool
 }
 
+const (
+	Cubic = "cubic"
+	Reno  = "reno"
+)
+
 type Config struct {
 	// largest ip packet the device takes. required
 	MTU uint32
+	// limits of the per-connection tcp buffers, in bytes. memory is taken
+	// as data arrives, not up front. required
+	RecvBuffer int
+	SendBuffer int
+	// cubic or reno. required
+	Congestion string
+	// how long a closed connection waits for late segments; 0 does not
+	// wait, which suits a peer that is the local system
+	TimeWait time.Duration
+	// idle time before a keepalive probe; 0 sends none
+	KeepAlive time.Duration
 	// the device does not fill in or has already verified checksums, as
 	// with a local system and offload
 	RxChecksumOffload bool
 
+	// called in its own goroutine for every new incoming tcp connection;
+	// nil refuses them all
+	TCP func(*TCPRequest)
 	// called in its own goroutine for every new incoming udp flow; nil
 	// answers with port unreachable
 	UDP func(*UDPConn)
 }
 
 const (
-	minMTU = 576
-	maxMTU = 65535
-	// prebuilt packets waiting for the writer; more are dropped
+	minMTU    = 576
+	maxMTU    = 65535
+	minBuffer = 4 << 10
+	maxBuffer = 1 << 30
+	// prebuilt packets (rst, icmp, last ack) waiting for the writer; more
+	// are dropped
 	controlQueue = 1024
 )
 
 func (c *Config) check() error {
-	if c.MTU < minMTU || c.MTU > maxMTU {
+	switch {
+	case c.MTU < minMTU || c.MTU > maxMTU:
 		return fmt.Errorf("croll: mtu must be between %d and %d", minMTU, maxMTU)
+	case c.RecvBuffer < minBuffer || c.RecvBuffer > maxBuffer:
+		return fmt.Errorf("croll: recv buffer must be between %d and %d", minBuffer, maxBuffer)
+	case c.SendBuffer < minBuffer || c.SendBuffer > maxBuffer:
+		return fmt.Errorf("croll: send buffer must be between %d and %d", minBuffer, maxBuffer)
+	case c.Congestion != Cubic && c.Congestion != Reno:
+		return errors.New("croll: congestion must be cubic or reno")
+	case c.TimeWait < 0 || c.KeepAlive < 0:
+		return errors.New("croll: durations must not be negative")
 	}
 	return nil
 }
@@ -68,20 +102,29 @@ type Flow struct {
 
 // counters since New
 type Stats struct {
-	Dropped uint64 // incoming packets thrown away as malformed
+	Retransmits uint64 // tcp segments sent again
+	Timeouts    uint64 // retransmission timeouts
+	Dropped     uint64 // incoming packets thrown away as malformed
 }
 
 type Stack struct {
-	dev Device
-	off Offloader // nil without offload
-	cfg Config
+	dev    Device
+	off    Offloader // nil without offload
+	cfg    Config
+	start  time.Time
+	secret uint32
+	isn    func() uint32 // initial sequence numbers; tests fix them
 
 	mu     sync.RWMutex
+	tcp    map[Flow]*TCPConn
 	udp    map[Flow]*UDPConn
 	closed bool
 
 	txMu sync.Mutex // serialises device writes
 
+	qmu     sync.Mutex
+	queue   fifo          // connections with something to send
+	wake    chan struct{} // the writer has work
 	ctrl    chan []byte
 	done    chan struct{}
 	flushed chan struct{}
@@ -89,7 +132,7 @@ type Stack struct {
 
 	frags reassembly // owned by the reader
 
-	dropped atomic.Uint64
+	retransmits, timeouts, dropped atomic.Uint64
 }
 
 // takes over the device: Close closes it
@@ -100,7 +143,12 @@ func New(dev Device, cfg Config) (*Stack, error) {
 	s := &Stack{
 		dev:     dev,
 		cfg:     cfg,
+		start:   time.Now(),
+		secret:  rand.Uint32(),
+		isn:     rand.Uint32,
+		tcp:     make(map[Flow]*TCPConn),
 		udp:     make(map[Flow]*UDPConn),
+		wake:    make(chan struct{}, 1),
 		ctrl:    make(chan []byte, controlQueue),
 		done:    make(chan struct{}),
 		flushed: make(chan struct{}),
@@ -111,7 +159,7 @@ func New(dev Device, cfg Config) (*Stack, error) {
 	return s, nil
 }
 
-// ends every flow, closes the device and waits for the stack's own
+// resets every connection, closes the device and waits for the stack's own
 // goroutines
 func (s *Stack) Close() error {
 	s.mu.Lock()
@@ -120,15 +168,22 @@ func (s *Stack) Close() error {
 		return nil
 	}
 	s.closed = true
+	tcp := make([]*TCPConn, 0, len(s.tcp))
+	for _, c := range s.tcp {
+		tcp = append(tcp, c)
+	}
 	udp := make([]*UDPConn, 0, len(s.udp))
 	for _, c := range s.udp {
 		udp = append(udp, c)
 	}
 	s.mu.Unlock()
+	for _, c := range tcp {
+		c.abort()
+	}
 	for _, c := range udp {
 		c.Close()
 	}
-	// the writer sends what is queued before the device goes away
+	// the writer sends the resets before the device goes away
 	close(s.done)
 	<-s.flushed
 	err := s.dev.Close()
@@ -137,8 +192,11 @@ func (s *Stack) Close() error {
 }
 
 func (s *Stack) Stats() Stats {
-	return Stats{s.dropped.Load()}
+	return Stats{s.retransmits.Load(), s.timeouts.Load(), s.dropped.Load()}
 }
+
+// monotonic nanoseconds since New; never 0, which means unset
+func (s *Stack) now() int64 { return int64(time.Since(s.start)) + 1 }
 
 func (s *Stack) read() {
 	buf := make([]byte, 1<<16)
@@ -153,22 +211,59 @@ func (s *Stack) read() {
 	}
 }
 
-// sends the prebuilt packets
+// the only sender of tcp segments: it takes one segment at a time from each
+// connection in turn, so a slow device holds the senders back and nothing is
+// queued or dropped on the way out
 func (s *Stack) write() {
 	defer close(s.flushed)
+	buf := make([]byte, 1<<16+128)
+	var parts [3][]byte
 	for {
 		select {
 		case p := <-s.ctrl:
 			s.transmit(p)
-		case <-s.done:
-			for {
-				select {
-				case p := <-s.ctrl:
-					s.transmit(p)
-				default:
-					return
+			continue
+		default:
+		}
+		c := s.pop()
+		if closed(s.done) {
+			c = nil
+		}
+		if c == nil {
+			select {
+			case <-s.wake:
+			case p := <-s.ctrl:
+				s.transmit(p)
+			case <-s.done:
+				for {
+					select {
+					case p := <-s.ctrl:
+						s.transmit(p)
+					default:
+						return
+					}
 				}
 			}
+			continue
+		}
+		n, off, offload := c.output(buf, &parts)
+		if n == 0 {
+			continue
+		}
+		s.txMu.Lock()
+		switch {
+		case !offload:
+			s.dev.WritePacket(buf[:n])
+		case len(parts[1]) == 0:
+			s.off.WriteOffload(parts[:1], off)
+		case len(parts[2]) == 0:
+			s.off.WriteOffload(parts[:2], off)
+		default:
+			s.off.WriteOffload(parts[:], off)
+		}
+		s.txMu.Unlock()
+		if len(parts[1]) > 0 {
+			c.unpin()
 		}
 	}
 }
@@ -185,4 +280,51 @@ func (s *Stack) control(p []byte) {
 	case s.ctrl <- p:
 	default:
 	}
+}
+
+func (s *Stack) push(c *TCPConn) {
+	s.qmu.Lock()
+	if c.queued {
+		s.qmu.Unlock()
+		return
+	}
+	c.queued = true
+	s.queue.push(c)
+	s.qmu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Stack) pop() *TCPConn {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	c := s.queue.pop()
+	if c != nil {
+		c.queued = false
+	}
+	return c
+}
+
+type fifo struct{ head, tail *TCPConn }
+
+func (q *fifo) push(c *TCPConn) {
+	if q.tail == nil {
+		q.head, q.tail = c, c
+		return
+	}
+	q.tail.next, q.tail = c, c
+}
+
+func (q *fifo) pop() *TCPConn {
+	c := q.head
+	if c == nil {
+		return nil
+	}
+	if q.head = c.next; q.head == nil {
+		q.tail = nil
+	}
+	c.next = nil
+	return c
 }

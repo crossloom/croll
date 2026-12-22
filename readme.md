@@ -41,7 +41,7 @@ stack, err := croll.New(dev, croll.Config{
 
 ## road
 
-- [ ] tcp, udp, icmp echo over ipv4 and ipv6
+- [x] tcp, udp, icmp echo over ipv4 and ipv6
 - [ ] tun on linux, macos, windows
 - [ ] faster download on a single connection
 - [ ] ecn, path mtu discovery

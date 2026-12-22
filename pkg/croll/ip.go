@@ -82,6 +82,15 @@ func (s *Stack) input6(b []byte) {
 
 func (s *Stack) deliver(src, dst netip.Addr, proto uint8, p, header []byte) {
 	switch {
+	case proto == protoTCP:
+		if len(p) < tcpLen || dst.IsMulticast() {
+			return
+		}
+		if !s.cfg.RxChecksumOffload && checksum(p, pseudo(src, dst, proto, len(p))) != 0 {
+			s.dropped.Add(1)
+			return
+		}
+		s.inputTCP(Flow{netip.AddrPortFrom(src, be.Uint16(p)), netip.AddrPortFrom(dst, be.Uint16(p[2:]))}, p)
 	case proto == protoUDP:
 		if len(p) < udpLen {
 			return
