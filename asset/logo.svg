@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="84 96 232 208" role="img" aria-labelledby="title">
+  <title id="title">Croll</title>
+  <defs>
+    <path id="link" d="M92 180v-61l14-14h100.8l9.9 4.1 52.7 52.7 4.1 9.9V200l-14 14H205v-28h40v-8.7L200.7 133H120v47z"/>
+  </defs>
+  <g fill="#b6d2ff">
+    <use href="#link"/>
+    <use href="#link" transform="rotate(180 200 200)"/>
+  </g>
+</svg>
