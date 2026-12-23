@@ -26,6 +26,14 @@ func Mutate() error {
 	return run("", nil, "gremlins", "unleash", "./pkg/croll", "--schemata", "--timeout-coefficient", "3", "--timeout-max", "60s", "--output-statuses", "l")
 }
 
+// croll against gvisor, see bench/main.go. linux only
+func Bench() error {
+	if err := run("bench", nil, "go", "build", "-o", "../bin/crollbench", "."); err != nil {
+		return err
+	}
+	return run("", nil, "unshare", "-Urn", "bin/crollbench", "-runs", "5", "-duration", "2s")
+}
+
 func run(dir string, env []string, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Dir, cmd.Env = dir, append(append(os.Environ(), "CGO_ENABLED=0"), env...)
