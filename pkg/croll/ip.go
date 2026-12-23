@@ -108,8 +108,16 @@ func (s *Stack) deliver(src, dst netip.Addr, proto uint8, p, header []byte) {
 		}
 		s.inputUDP(Flow{netip.AddrPortFrom(src, be.Uint16(p)), netip.AddrPortFrom(dst, be.Uint16(p[2:]))}, p[udpLen:], header)
 	case proto == protoICMP && src.Is4():
+		if len(p) >= 8 && p[0] == 3 && p[1] == 4 && checksum(p, 0) == 0 {
+			s.tooBig(p, false)
+			return
+		}
 		s.echo(src, dst, proto, p, 8, 0)
 	case proto == protoICMPv6 && src.Is6():
+		if len(p) >= 8 && p[0] == 2 && checksum(p, pseudo(src, dst, proto, len(p))) == 0 {
+			s.tooBig(p, true)
+			return
+		}
 		s.echo(src, dst, proto, p, 128, 129)
 	}
 }

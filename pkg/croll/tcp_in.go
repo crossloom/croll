@@ -87,7 +87,7 @@ func (c *TCPConn) options(g *segment) {
 			peer = 1220
 		}
 	}
-	c.mss = min(peer, int(c.s.cfg.MTU)-ip-tcpLen)
+	c.mss = min(peer, c.s.mtuTo(c.key.Src.Addr())-ip-tcpLen)
 	c.sackOK = g.sackOK
 	c.wsOK = g.wscale >= 0
 	if c.wsOK {

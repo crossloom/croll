@@ -118,6 +118,7 @@ type Stack struct {
 	mu     sync.RWMutex
 	tcp    map[Flow]*TCPConn
 	udp    map[Flow]*UDPConn
+	paths  map[netip.Addr]path // only peers with less than the device mtu
 	closed bool
 
 	txMu sync.Mutex // serialises device writes

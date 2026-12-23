@@ -88,6 +88,15 @@ func (c *congestion) loss(flight int) {
 	c.credit = 0
 }
 
+// segments became smaller; the window in bytes stays
+func (c *congestion) resize(mss int) {
+	f := float64(c.mss) / float64(mss)
+	c.wmax, c.west = c.wmax*f, c.west*f
+	c.mss = mss
+	c.cwnd, c.ssthresh = max(c.cwnd, mss), max(c.ssthresh, 2*mss)
+	c.epoch = 0
+}
+
 // the retransmission timer fired
 func (c *congestion) timeout(flight int, first bool) {
 	if first {

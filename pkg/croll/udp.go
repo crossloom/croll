@@ -102,7 +102,7 @@ func (c *UDPConn) Read(p []byte) (int, error) {
 var udpBuffers = sync.Pool{New: func() any { return new([1<<16 + ipv6Len]byte) }}
 
 // sends one datagram back to the peer, from the address it sent to.
-// fragmented when it does not fit the mtu
+// fragmented when it does not fit the mtu of the device or of the path
 func (c *UDPConn) Write(p []byte) (int, error) {
 	switch {
 	case closed(c.done):
@@ -127,7 +127,8 @@ func (c *UDPConn) Write(p []byte) (int, error) {
 	acc := pseudo(src.Addr(), dst.Addr(), protoUDP, l)
 
 	s := c.s
-	fits := ipl+l <= int(s.cfg.MTU)
+	mtu := s.mtuTo(dst.Addr())
+	fits := ipl+l <= mtu
 	offload := fits && s.off != nil
 	if offload {
 		be.PutUint16(u[6:], fold(acc))
@@ -155,7 +156,7 @@ func (c *UDPConn) Write(p []byte) (int, error) {
 		putIP(buf[:], src.Addr(), dst.Addr(), protoUDP, l)
 		err = s.dev.WritePacket(buf[:ipl+l])
 	default:
-		err = s.fragment(src.Addr(), dst.Addr(), protoUDP, u)
+		err = s.fragment(src.Addr(), dst.Addr(), protoUDP, u, mtu)
 	}
 	if err != nil {
 		return 0, c.opError("write", err)
@@ -164,13 +165,13 @@ func (c *UDPConn) Write(p []byte) (int, error) {
 }
 
 // sends p as ip fragments; txMu is held
-func (s *Stack) fragment(src, dst netip.Addr, proto uint8, p []byte) error {
+func (s *Stack) fragment(src, dst netip.Addr, proto uint8, p []byte, mtu int) error {
 	id := rand.Uint32()
 	hdr := ipv4Len
 	if src.Is6() {
 		hdr = ipv6Len + 8
 	}
-	size := (int(s.cfg.MTU) - hdr) &^ 7
+	size := (mtu - hdr) &^ 7
 	out := make([]byte, hdr+size)
 	for off := 0; off < len(p); off += size {
 		part := p[off:min(off+size, len(p))]

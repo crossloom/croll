@@ -165,3 +165,21 @@ func TestRTTEstimator(t *testing.T) {
 		})
 	})
 }
+
+// smaller segments, the same window: in bytes nothing moves, and cubic, which
+// counts in segments, aims for the same number of bytes as before
+func TestResizeKeepsTheWindow(t *testing.T) {
+	c := avoiding(true, 100)
+	c.loss(100 * m)
+	c.west, c.epoch = 70, 1
+	c.resize(m / 2)
+	if c.cwnd != 70*m || c.ssthresh != 70*m || c.mss != m/2 || c.wmax != 200 || c.west != 140 || c.epoch != 0 {
+		t.Fatalf("%+v", c)
+	}
+	c = avoiding(true, 1)
+	c.ssthresh = 1
+	c.resize(2 * m) // never under one segment, the threshold never under two
+	if c.cwnd != 2*m || c.ssthresh != 4*m {
+		t.Fatalf("%+v", c)
+	}
+}
