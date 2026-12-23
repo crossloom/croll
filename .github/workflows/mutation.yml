@@ -1,0 +1,36 @@
+# do the tests notice when the code is broken? gremlins changes conditions and
+# arithmetic one at a time and expects a test to fail for each. on a pull
+# request only the changed lines are tried
+name: mutation
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1
+      - name: mutate
+        run: |
+          scope=()
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            scope=(--diff "origin/${{ github.base_ref }}")
+          fi
+          gremlins unleash ./pkg/croll "${scope[@]}" --schemata --timeout-coefficient 3 --timeout-max 60s \
+            --output-statuses l --threshold-efficacy 75

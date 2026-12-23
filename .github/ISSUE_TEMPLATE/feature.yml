@@ -1,0 +1,31 @@
+name: feature request
+description: propose a protocol feature or api change
+labels: [enhancement]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: area
+      options:
+        - tcp
+        - udp / ip / icmp
+        - device
+        - api
+        - performance
+        - build
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: proposal
+      placeholder: what should change and how it fits the stack
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: rationale
+      placeholder: concrete use case
+    validations:
+      required: true

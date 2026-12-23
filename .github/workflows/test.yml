@@ -1,0 +1,129 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+# a newer push replaces the run of an older one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - name: cross build and vet without cgo
+        run: |
+          for target in linux/arm64 linux/arm linux/386 linux/riscv64 android/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64 dragonfly/amd64 illumos/amd64; do
+            echo "$target"
+            GOOS=${target%/*} GOARCH=${target#*/} go vet ./...
+          done
+      - name: bench builds
+        run: cd bench && go vet .
+
+  # the rules of the protocol, packet by packet, on every system the stack is
+  # meant to run on
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is arm64, and jobs for it often get no machine
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 ./...
+        env:
+          CGO_ENABLED: 0
+      - name: race detector
+        run: go test -short -count=2 -race ./pkg/croll
+        env:
+          CGO_ENABLED: 1
+      - name: coverage floor
+        shell: bash
+        run: |
+          go test -count=1 -coverprofile=coverage.out ./pkg/croll
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ { print int($3) }')
+          echo "coverage: $total%"
+          test "$total" -ge 92
+
+  # malformed packets must never panic
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -run '^$' -fuzz FuzzInput -fuzztime 90s ./pkg/croll
+
+  # against the tcp/ip stack of each system's own kernel
+  interop-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          sudo modprobe sch_netem || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)"; }
+          CGO_ENABLED=0 go test -c -o croll.test ./pkg/croll
+          sudo CROLL_TUN=1 unshare -n ./croll.test -test.run Kernel -test.v
+
+  interop-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          sudo sysctl -w net.inet.udp.maxdgram=65535
+          CGO_ENABLED=0 go test -c -o croll.test ./pkg/croll
+          sudo CROLL_TUN=1 ./croll.test -test.run Kernel -test.v
+
+  interop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: wintun
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
+          if ((Get-FileHash wintun.zip).Hash -ne '07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51') { throw 'wintun.zip does not match' }
+          Expand-Archive wintun.zip -DestinationPath .
+          Copy-Item wintun/bin/amd64/wintun.dll pkg/croll/
+      - name: kernel tests
+        shell: pwsh
+        run: |
+          netsh advfirewall set allprofiles state off
+          $env:CGO_ENABLED = 0
+          go test -c -o pkg/croll/croll.test.exe ./pkg/croll
+          $env:CROLL_TUN = 1
+          cd pkg/croll
+          ./croll.test.exe "-test.run=Kernel" "-test.v"
+          exit $LASTEXITCODE

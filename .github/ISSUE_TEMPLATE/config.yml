@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: manual
+    url: https://github.com/crossloom/croll/blob/master/man
+    about: api, protocols supported and limits
