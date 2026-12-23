@@ -8,7 +8,7 @@
 
 ## what
 
-userspace tcp/ip stack for tun devices, the replacement for gvisor netstack in [crossloom](https://github.com/crossloom/crossloom). pure go, builds without cgo, ends tcp and udp over ipv4 and ipv6 for any destination and hands every flow over as a `net.Conn`
+userspace tcp/ip stack for tun devices, the replacement for gvisor netstack in [crossloom](https://github.com/crossloom/crossloom). pure go, builds without cgo, ends tcp and udp over ipv4 and ipv6 for any destination and hands every flow over as a `net.Conn`. details in [man](man), numbers against gvisor in [bench/results.md](bench/results.md)
 
 ```go
 dev, err := tun.Open("tun0", true)

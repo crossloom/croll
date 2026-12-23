@@ -1,0 +1,118 @@
+croll(3)                   library functions manual                   croll(3)
+
+name
+       croll - userspace tcp/ip stack for tun devices
+
+synopsis
+       import "github.com/crossloom/croll/pkg/croll"
+       import "github.com/crossloom/croll/tun"
+
+       dev, err := tun.Open("tun0", true)
+       stack, err := croll.New(dev, croll.Config{...})
+
+description
+       croll takes ip packets from a device and ends tcp and udp there, for
+       any destination address. every new flow is handed to the application
+       as a net.Conn. it is plain go and builds with CGO_ENABLED=0.
+
+       it does not configure the device, addresses or routes.
+
+config
+       mtu: 1500              largest ip packet of the device, 576..65535
+       recvbuffer: bytes      per tcp connection, 4 KiB..1 GiB
+       sendbuffer: bytes      per tcp connection, 4 KiB..1 GiB
+       congestion: cubic      cubic or reno
+       mtu, the buffers and congestion are required.
+
+       buffers are limits: memory is taken as data arrives, and buffers
+       over 16 KiB are given back after 5 to 10 quiet seconds.
+
+       timewait: duration     0 does not wait. a new syn with a higher
+                              sequence number replaces a waiting
+                              connection either way
+       keepalive: duration    idle time before a probe, 0 sends none
+       rxchecksumoffload      do not verify incoming checksums. needed with
+                              an offloading tun device
+       tcp: func              called for every incoming syn; nil refuses
+       udp: func              called for every new udp flow; nil answers
+                              port unreachable
+
+tcp
+       the TCP handler gets a TCPRequest. the peer receives the syn-ack only
+       from Accept, so the application can connect onward first and Reject
+       with a reset when that fails. until then repeated syns are ignored.
+       call one of the two.
+
+       TCPConn is a net.Conn with CloseWrite and CloseRead. LocalAddr is the
+       destination the peer asked for, RemoteAddr the peer. Close delivers
+       queued data and sends a fin; with unread data it sends a reset.
+
+       Stack.Dial opens a connection towards the device, from any source
+       address the peer can reach.
+
+udp
+       one flow is one source and destination pair. UDPConn is a net.Conn
+       where one Read is one datagram; it lives until Close, so idle flows
+       are ended by the application with SetReadDeadline. up to 256
+       datagrams wait to be read, more are dropped.
+
+protocols
+       ipv4       fragments reassembled and produced for udp; no options
+                  are sent
+       ipv6       hop-by-hop, routing, destination and fragment headers
+       icmp       echo answered for any address, port unreachable
+       path mtu   rfc 1191 and 8201, from icmp reports. one counts only if
+                  it quotes a tcp segment in flight or an open udp flow.
+                  tcp goes on in smaller segments, udp in fragments. the
+                  limit is kept per peer for 10 minutes and is not taken
+                  below 552 bytes, or 1280 with ipv6
+       tcp        rfc 9293; window scale, timestamps and paws (rfc 7323);
+                  sack (rfc 2018) and recovery (rfc 6675); newreno without
+                  sack; tail loss probe; cubic (rfc 9438); rto (rfc 6298);
+                  zero window probes; delayed ack; challenge acks
+                  (rfc 5961); ecn (rfc 3168) when the peer agrees
+       udp        rfc 768
+
+       not there: nagle, path mtu discovery without icmp (rfc 8899),
+       urgent data, simultaneous open, syn cookies, arp and neighbour
+       discovery, ethernet, multicast groups, listening sockets.
+
+devices
+       a Device reads and writes one ip packet per call. an Offloader also
+       takes tcp packets of many segments with an unfinished checksum.
+
+       tun.Open(name, offload) returns a device with a Name() method. it
+       does not set addresses or routes.
+
+       linux    /dev/net/tun, created or attached to. offload is
+                IFF_VNET_HDR with TSO. tun.FromFD(fd) takes an open one.
+       macos    utun. name is utun or utunN. no offload. tun.FromFD(fd).
+       windows  wintun, with wintun.dll next to the binary or on the dll
+                search path. no offload.
+
+       other systems bring their own Device.
+
+stats
+       Stack.Stats() counts retransmitted segments, retransmission timeouts
+       and malformed packets dropped.
+
+testing
+       go tool mage test      rule by rule against a scripted peer in
+                              virtual time, and whole transfers between two
+                              stacks over a link that loses, duplicates and
+                              reorders
+       go tool mage interop   against the running linux kernel over tun,
+                              with netem and a router with a narrow
+                              link, in its own network namespace
+       go tool mage mutate    breaks the code line by line and expects a
+                              test to fail; needs gremlins
+
+       on macos and windows the kernel tests change the routes of the
+       machine and are run by ci on throwaway ones; see the top of
+       pkg/croll/interop_test.go.
+       go tool mage bench     against gvisor netstack; see bench/results.md
+
+see also
+       crossloom(1)
+
+croll(3)
