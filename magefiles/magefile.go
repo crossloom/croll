@@ -12,6 +12,15 @@ var Default = Test
 // unit tests over an in-memory link
 func Test() error { return run("", nil, "go", "test", "./...") }
 
+// tests against the running kernel's tcp/ip stack over a tun device, in a new
+// network namespace. linux only
+func Interop() error {
+	if err := run("", nil, "go", "test", "-c", "-o", "bin/croll.test", "./pkg/croll"); err != nil {
+		return err
+	}
+	return run("", []string{"CROLL_TUN=1"}, "unshare", "-Urn", "bin/croll.test", "-test.run", "Kernel", "-test.v")
+}
+
 // mutation testing of the stack, needs github.com/go-gremlins/gremlins
 func Mutate() error {
 	return run("", nil, "gremlins", "unleash", "./pkg/croll", "--schemata", "--timeout-coefficient", "3", "--timeout-max", "60s", "--output-statuses", "l")
