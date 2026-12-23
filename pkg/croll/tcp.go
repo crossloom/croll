@@ -67,6 +67,12 @@ type TCPConn struct {
 	finAcked  bool
 	cc        congestion
 
+	// explicit congestion notification, rfc 3168
+	ecn    bool // both ends do it
+	echo   bool // a mark arrived: say so until the peer has reacted
+	cwrDue bool // the window was reduced: tell the peer with the next new data
+	cwrEnd seq  // marks below this belong to a window already reduced for
+
 	// loss recovery
 	sacked     spans
 	dupAcks    int
@@ -484,7 +490,7 @@ func (r *TCPRequest) Reject() {
 func (c *TCPConn) start() {
 	c.iss = seq(c.s.isn())
 	c.sndUna, c.sndNxt, c.sndMax = c.iss, c.iss, c.iss
-	c.recover, c.rtxNxt = c.iss, c.iss
+	c.recover, c.rtxNxt, c.cwrEnd = c.iss, c.iss, c.iss
 	c.needSyn = true
 	c.s.push(c)
 }

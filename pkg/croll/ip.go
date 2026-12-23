@@ -30,14 +30,18 @@ func (s *Stack) input4(b []byte) {
 	if src.IsMulticast() || src.IsUnspecified() || dst == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 		return
 	}
-	proto, payload := b[9], b[hl:total]
+	proto, payload, ce := b[9], b[hl:total], congested(b)
 	if f := be.Uint16(b[6:]); f&0x3fff != 0 {
 		k := fragKey{src, dst, uint32(be.Uint16(b[4:])), proto}
 		if payload = s.frags.add(k, int(f&0x1fff)*8, f&0x2000 != 0, payload); payload == nil {
+			if ce {
+				s.frags.mark(k)
+			}
 			return
 		}
+		ce = ce || s.frags.ce
 	}
-	s.deliver(src, dst, proto, payload, b[:hl])
+	s.deliver(src, dst, proto, payload, b[:hl], ce)
 }
 
 func (s *Stack) input6(b []byte) {
@@ -51,7 +55,7 @@ func (s *Stack) input6(b []byte) {
 	if src.IsMulticast() || src.IsUnspecified() {
 		return
 	}
-	next, payload := b[6], b[ipv6Len:ipv6Len+n]
+	next, payload, ce := b[6], b[ipv6Len:ipv6Len+n], congested(b)
 	for {
 		switch next {
 		case 0, 43, 60: // hop by hop, routing, destination options
@@ -70,17 +74,21 @@ func (s *Stack) input6(b []byte) {
 			next, payload = inner, payload[8:]
 			if f&0xfff9 != 0 {
 				if payload = s.frags.add(k, int(f&0xfff8), f&1 != 0, payload); payload == nil {
+					if ce {
+						s.frags.mark(k)
+					}
 					return
 				}
+				ce = ce || s.frags.ce
 			}
 		default:
-			s.deliver(src, dst, next, payload, b[:ipv6Len])
+			s.deliver(src, dst, next, payload, b[:ipv6Len], ce)
 			return
 		}
 	}
 }
 
-func (s *Stack) deliver(src, dst netip.Addr, proto uint8, p, header []byte) {
+func (s *Stack) deliver(src, dst netip.Addr, proto uint8, p, header []byte, ce bool) {
 	switch {
 	case proto == protoTCP:
 		if len(p) < tcpLen || dst.IsMulticast() {
@@ -90,7 +98,7 @@ func (s *Stack) deliver(src, dst netip.Addr, proto uint8, p, header []byte) {
 			s.dropped.Add(1)
 			return
 		}
-		s.inputTCP(Flow{netip.AddrPortFrom(src, be.Uint16(p)), netip.AddrPortFrom(dst, be.Uint16(p[2:]))}, p)
+		s.inputTCP(Flow{netip.AddrPortFrom(src, be.Uint16(p)), netip.AddrPortFrom(dst, be.Uint16(p[2:]))}, p, ce)
 	case proto == protoUDP:
 		if len(p) < udpLen {
 			return
@@ -158,11 +166,15 @@ type fragKey struct {
 type fragments struct {
 	data  []byte
 	have  spans
-	total int // 0 until the last fragment is seen
+	total int  // 0 until the last fragment is seen
+	ce    bool // one of them met congestion
 	since time.Time
 }
 
-type reassembly struct{ m map[fragKey]*fragments }
+type reassembly struct {
+	m  map[fragKey]*fragments
+	ce bool // a fragment before the last one of the datagram just completed was marked
+}
 
 // takes one fragment and returns the whole payload once there is no hole. an
 // overlap throws the datagram away, rfc 5722
@@ -200,7 +212,16 @@ func (r *reassembly) add(k fragKey, off int, more bool, p []byte) []byte {
 		return nil
 	}
 	delete(r.m, k)
+	r.ce = f.ce
 	return f.data
+}
+
+// notes that a fragment of k met congestion; that marks the whole datagram, rfc
+// 3168 5.3
+func (r *reassembly) mark(k fragKey) {
+	if f := r.m[k]; f != nil {
+		f.ce = true
+	}
 }
 
 // drops stale datagrams, and the oldest when there are too many

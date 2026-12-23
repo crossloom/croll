@@ -44,7 +44,19 @@ func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload) {
 	if length > 0 && sq+seq(length) == c.sndUna+seq(c.snd.n) {
 		flags |= flagPSH
 	}
+	if c.echo {
+		flags |= flagECE
+	}
+	// rfc 3168 6.1.4 to 6.1.6: only new data is marked as ecn-capable
+	fresh := c.ecn && length > 0 && sq.ge(c.sndMax)
+	if fresh && c.cwrDue {
+		flags |= flagCWR
+		c.cwrDue = false
+	}
 	n, off := c.build(buf, parts, flags, sq, length, now)
+	if fresh {
+		putECT(buf)
+	}
 	if ok {
 		if probe {
 			c.rtoAt = 0 // the timer starts over from a probe, rfc 8985 7.3
@@ -99,7 +111,8 @@ func (c *TCPConn) pipe() int {
 
 // the longest payload of one packet
 func (c *TCPConn) maxSegment() int {
-	if c.s.off == nil {
+	// cwr belongs on one segment, not on each that the system cuts
+	if c.s.off == nil || c.cwrDue {
 		return c.mss
 	}
 	return max((maxPacket-ipv6Len-tcpLen-40)/c.mss*c.mss, c.mss)
@@ -250,6 +263,13 @@ func (c *TCPConn) outputSyn(buf []byte) (int, Offload) {
 	answer := c.state == stateSynRcvd
 	if answer {
 		flags |= flagACK
+		if c.ecn {
+			flags |= flagECE
+		}
+	} else if c.retries == 0 {
+		// a syn that got no answer is repeated without, in case
+		// something on the way dislikes it
+		flags |= flagECE | flagCWR
 	}
 	src, dst := c.key.Dst, c.key.Src
 	ipl := ipHeaderLen(src.Addr())
@@ -414,7 +434,11 @@ func (c *TCPConn) ackPacket() []byte {
 	src, dst := c.key.Dst, c.key.Src
 	ipl := ipHeaderLen(src.Addr())
 	t := buf[ipl:]
-	putTCP(t, src.Port(), dst.Port(), c.ackSeq(), c.rcvNxt, tcpLen, flagACK, c.window())
+	flags := uint8(flagACK)
+	if c.echo {
+		flags |= flagECE
+	}
+	putTCP(t, src.Port(), dst.Port(), c.ackSeq(), c.rcvNxt, tcpLen, flags, c.window())
 	l := tcpLen
 	if c.ts {
 		o := t[tcpLen:]

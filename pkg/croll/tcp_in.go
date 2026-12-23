@@ -25,12 +25,13 @@ const (
 	initialQuickAcks = 16
 )
 
-func (s *Stack) inputTCP(key Flow, b []byte) {
+func (s *Stack) inputTCP(key Flow, b []byte, ce bool) {
 	var g segment
 	if !g.parse(b) {
 		s.dropped.Add(1)
 		return
 	}
+	g.ce = ce
 	s.mu.RLock()
 	c := s.tcp[key]
 	s.mu.RUnlock()
@@ -53,6 +54,7 @@ func (s *Stack) unknown(key Flow, g *segment) {
 		c := s.newConn(key)
 		c.irs, c.rcvNxt = g.seq, g.seq+1
 		c.options(g)
+		c.ecn = g.flags&(flagECE|flagCWR) == flagECE|flagCWR
 		c.sndWnd = int(g.wnd)
 		c.wl1 = g.seq
 		s.mu.Lock()
@@ -264,6 +266,7 @@ func (c *TCPConn) inputSynSent(g *segment) {
 		c.irs, c.rcvNxt = g.seq, g.seq+1
 		c.rcvAdv = c.rcvNxt
 		c.options(g)
+		c.ecn = g.flags&(flagECE|flagCWR) == flagECE
 		c.sndUna = g.ack
 		c.sndWnd = int(g.wnd) // a syn is never scaled
 		c.maxWnd, c.wl1, c.wl2 = c.sndWnd, g.seq, g.ack
@@ -314,6 +317,11 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 		return false
 	}
 
+	flight := int(c.sndMax - c.sndUna)
+	// news of congestion, once per window: the peer stops repeating it when
+	// something sent after cwrEnd, with cwr on it, has arrived
+	marked := c.ecn && g.flags&flagECE != 0 && ack.ge(c.sndUna) && flight > 0 &&
+		!c.recovering && !c.cwrDue && ack.gt(c.cwrEnd)
 	newSack := false
 	if c.sackOK {
 		for _, b := range g.sack[:g.nsack] {
@@ -328,7 +336,6 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 	wnd := int(g.wnd) << c.sndScale
 	switch {
 	case ack.gt(c.sndUna):
-		flight := int(c.sndMax - c.sndUna)
 		acked := int(ack - c.sndUna)
 		if c.finQueued && !c.finAcked && ack == c.finAt()+1 {
 			c.finAcked = true
@@ -339,6 +346,7 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 		c.sndNxt = seqMax(c.sndNxt, ack)
 		c.rtxNxt = seqMax(c.rtxNxt, ack)
 		c.recover = seqMax(c.recover, ack-1<<30) // keep it comparable
+		c.cwrEnd = seqMax(c.cwrEnd, ack-1<<30)
 		c.sacked.trim(ack)
 		c.rtxAt = 0 // it was about the previous first hole
 		c.sample()
@@ -346,8 +354,9 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 		c.resetRTO()
 		switch {
 		case !c.recovering:
-			// grow only a window that is in use
-			if flight >= c.cc.cwnd/2 {
+			// grow only a window that is in use, and not one just
+			// reduced for a mark
+			if flight >= c.cc.cwnd/2 && !marked && (ack.gt(c.cwrEnd) || c.cc.cwnd < c.cc.ssthresh) {
 				c.cc.ack(acked, now, c.srtt)
 			}
 		case ack.ge(c.recover):
@@ -391,6 +400,11 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 		c.rtxNxt, c.rtxAt = c.sndUna, 0
 	}
 
+	if marked {
+		c.reduced()
+		c.cc.loss(flight)
+	}
+
 	if !c.recovering && c.sndMax != c.sndUna && c.sndUna.ge(c.recover) {
 		sacked := c.sacked.size()
 		// with less than four segments out there will not be three
@@ -401,7 +415,10 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 			c.recover = c.sndMax
 			c.rtxNxt = c.sndUna
 			c.rttAt, c.tailAt, c.rtxAt = 0, 0, 0
-			c.cc.loss(int(c.sndMax - c.sndUna))
+			if c.sndUna.ge(c.cwrEnd) { // else a mark has reduced this window
+				c.reduced()
+				c.cc.loss(int(c.sndMax - c.sndUna))
+			}
 		}
 	}
 
@@ -420,8 +437,21 @@ func (c *TCPConn) inputAck(g *segment, now int64) bool {
 	return c.state != stateClosed
 }
 
+// notes that what is out now has had its reduction
+func (c *TCPConn) reduced() {
+	c.cwrEnd, c.cwrDue = c.sndMax, c.ecn
+}
+
 func (c *TCPConn) inputData(g *segment, now int64) {
 	data, sq := g.data, g.seq
+	if c.ecn && len(data) > 0 {
+		if g.flags&flagCWR != 0 {
+			c.echo = false
+		}
+		if g.ce {
+			c.echo, c.ackNow = true, c.ackNow || !c.echo
+		}
+	}
 	fin := g.flags&flagFIN != 0
 	if len(data) == 0 && !fin {
 		return
@@ -647,6 +677,7 @@ func (c *TCPConn) retransmitTimeout(now int64) {
 		return
 	}
 	c.cc.timeout(int(c.sndMax-c.sndUna), c.retries == 1)
+	c.reduced()
 	c.recovering, c.dupAcks, c.tailProbed = false, 0, true
 	c.recover = c.sndMax
 	c.sndNxt = c.sndUna // send again from the start, past what is sacked

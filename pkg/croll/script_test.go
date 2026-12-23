@@ -30,6 +30,14 @@ const (
 	rst = 4
 	psh = 8
 	ack = 16
+	ece = 64
+	cwr = 128
+)
+
+// the ecn field of the ip header
+const (
+	ect0 = 2
+	ce   = 3
 )
 
 // the device under the stack
@@ -120,6 +128,18 @@ func ipPacket(src, dst netip.Addr, proto uint8, payload []byte) []byte {
 	return append(h, payload...)
 }
 
+// sets the ecn field of a packet
+func withECN(p []byte, ecn uint8) []byte {
+	if p[0]>>4 == 6 {
+		p[1] |= ecn << 4
+		return p
+	}
+	p[1] |= ecn
+	p[10], p[11] = 0, 0
+	binary.BigEndian.PutUint16(p[10:], ^uint16(refSum(0, p[:20])))
+	return p
+}
+
 type ipHeader struct {
 	src, dst netip.Addr
 	proto    uint8
@@ -153,6 +173,7 @@ type seg struct {
 	wnd      int // the window field, unscaled
 	data     []byte
 	sack     [][2]uint32
+	ecn      uint8 // of the ip header
 
 	// options; on a syn
 	mss          int
@@ -175,6 +196,7 @@ type peer struct {
 	mss, ws int
 	sackOK  bool
 	ts      bool
+	ecn     bool
 	tsVal   uint32
 	lastTS  uint32        // latest tsval from the stack
 	window  int           // bytes we advertise
@@ -279,7 +301,7 @@ func (p *peer) encode(g seg) []byte {
 	binary.BigEndian.PutUint16(h[14:], uint16(g.wnd))
 	t := slices.Concat(h, o, g.data)
 	binary.BigEndian.PutUint16(t[16:], ^uint16(refSum(refPseudo(p.src.Addr(), p.dst.Addr(), 6, len(t)), t)))
-	return ipPacket(p.src.Addr(), p.dst.Addr(), 6, t)
+	return withECN(ipPacket(p.src.Addr(), p.dst.Addr(), 6, t), g.ecn)
 }
 
 func (p *peer) decode(t []byte) seg {
@@ -355,6 +377,9 @@ func (p *peer) poll() (seg, bool) {
 			p.t.Fatalf("bad tcp checksum")
 		}
 		g := p.decode(h.payload)
+		if g.ecn = w.pkt[1] & 3; w.pkt[0]>>4 == 6 {
+			g.ecn = w.pkt[1] >> 4 & 3
+		}
 		if g.ts {
 			p.lastTS = g.tsVal
 		}
@@ -398,7 +423,7 @@ func (p *peer) all() []seg {
 
 func (g seg) String() string {
 	s := ""
-	for i, n := range []string{"FIN", "SYN", "RST", "PSH", "ACK"} {
+	for i, n := range []string{"FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"} {
 		if g.flags&(1<<i) != 0 {
 			s += n + " "
 		}
@@ -448,7 +473,11 @@ func (p *peer) open() *TCPConn {
 	p.t.Helper()
 	req := make(chan *TCPRequest, 1)
 	p.s.cfg.TCP = func(r *TCPRequest) { req <- r }
-	p.send(seg{flags: syn, mss: p.mss, ws: p.ws, sackOK: p.sackOK})
+	flags, answer := uint8(syn), uint8(syn|ack)
+	if p.ecn {
+		flags, answer = syn|ece|cwr, syn|ack|ece
+	}
+	p.send(seg{flags: flags, mss: p.mss, ws: p.ws, sackOK: p.sackOK})
 	r := <-req
 	res := make(chan *TCPConn, 1)
 	go func() {
@@ -459,7 +488,7 @@ func (p *peer) open() *TCPConn {
 		res <- c
 	}()
 	g := p.recv()
-	if g.flags != syn|ack || g.ack != 1 {
+	if g.flags != answer || g.ack != 1 || g.ecn != 0 {
 		p.t.Fatalf("got %s, want syn-ack", g)
 	}
 	time.Sleep(p.rtt)

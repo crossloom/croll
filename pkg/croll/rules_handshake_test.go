@@ -145,7 +145,7 @@ func dialing(p *peer) (chan error, seg) {
 func TestDialSyn(t *testing.T) {
 	script(t, func(t *testing.T, p *peer) {
 		res, g := dialing(p)
-		if g.flags != syn || g.seq != 0 || g.mss != 1460 || g.ws != 3 || !g.sackOK || !g.ts {
+		if g.flags != syn|ece|cwr || g.seq != 0 || g.mss != 1460 || g.ws != 3 || !g.sackOK || !g.ts {
 			t.Fatalf("got %s mss %d ws %d", g, g.mss, g.ws)
 		}
 		p.send(seg{flags: syn | ack, ack: 1, mss: 1460, ws: 7, sackOK: true})

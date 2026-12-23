@@ -44,7 +44,7 @@ stack, err := croll.New(dev, croll.Config{
 - [x] tcp, udp, icmp echo over ipv4 and ipv6
 - [x] tun on linux, macos, windows
 - [x] faster download on a single connection
-- [ ] ecn, path mtu discovery
+- [x] ecn, path mtu discovery
 - [ ] port to bsd, illumos, [haiku](https://github.com/haikuports/haikuports/blob/master/dev-lang/golang/golang-1.27.5.recipe)
 - [ ] replace gvisor in crossloom
 

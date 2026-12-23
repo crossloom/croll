@@ -96,6 +96,7 @@ type setup struct {
 	mtu     int
 	netem   string  // on packets from the kernel, linux only
 	loss    float64 // on packets from the stack
+	wrap    func(croll.Device) croll.Device
 }
 
 func start(t *testing.T, o setup, cfg croll.Config) *croll.Stack {
@@ -123,6 +124,9 @@ func start(t *testing.T, o setup, cfg croll.Config) *croll.Stack {
 		} else {
 			dev = lossy{dev, o.loss}
 		}
+	}
+	if o.wrap != nil {
+		dev = o.wrap(dev)
 	}
 	cfg.MTU, cfg.RxChecksumOffload = uint32(o.mtu), o.offload
 	cfg.RecvBuffer, cfg.SendBuffer, cfg.Congestion = 1<<20, 1<<20, croll.Cubic

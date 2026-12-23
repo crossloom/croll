@@ -26,6 +26,15 @@ const (
 	flagRST
 	flagPSH
 	flagACK
+	flagURG
+	flagECE
+	flagCWR
+)
+
+// the ecn field of an ip header, rfc 3168
+const (
+	ecnECT0 = 2
+	ecnCE   = 3
 )
 
 var be = binary.BigEndian
@@ -130,6 +139,25 @@ func putIP(b []byte, src, dst netip.Addr, proto uint8, n int) int {
 	return ipv6Len
 }
 
+// marks a finished ip header as ecn-capable
+func putECT(b []byte) {
+	if b[0]>>4 == 6 {
+		b[1] |= ecnECT0 << 4
+		return
+	}
+	b[1] |= ecnECT0
+	c := uint32(^be.Uint16(b[10:])) + ecnECT0
+	be.PutUint16(b[10:], ^uint16(c+c>>16))
+}
+
+// whether a router has marked this packet instead of dropping it
+func congested(header []byte) bool {
+	if header[0]>>4 == 6 {
+		return header[1]>>4&3 == ecnCE
+	}
+	return header[1]&3 == ecnCE
+}
+
 // sequence number arithmetic, rfc 9293 3.4
 type seq uint32
 
@@ -151,6 +179,7 @@ type segment struct {
 	flags    uint8
 	wnd      uint16
 	data     []byte
+	ce       bool // congestion was met on the way, from the ip header
 
 	mss          uint16 // 0 when absent
 	wscale       int8   // -1 when absent

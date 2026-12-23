@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -35,3 +37,16 @@ func ping(t *testing.T, addr string) {
 
 // a connected udp socket reports these on its own
 func reportUnreachable(*testing.T, net.Conn) {}
+
+func tcpInfo(c net.Conn) (info *unix.TCPInfo, err error) {
+	rc, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	if cerr := rc.Control(func(fd uintptr) {
+		info, err = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+	}); cerr != nil {
+		return nil, cerr
+	}
+	return
+}
