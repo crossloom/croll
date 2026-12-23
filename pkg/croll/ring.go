@@ -49,12 +49,11 @@ func (r *ring) writeAt(off int, p []byte) {
 	copy(r.buf, p[k:])
 }
 
-// appends as much of p as fits
-func (r *ring) write(p []byte) int {
-	p = p[:min(len(p), r.free())]
-	r.writeAt(r.n, p)
-	r.n += len(p)
-	return len(p)
+// room for k more bytes past the end, as at most two slices of the buffer. they
+// count once n has grown
+func (r *ring) space(k int) (a, b []byte) {
+	r.reserve(r.n + k)
+	return r.view(r.n, k)
 }
 
 // copies queued data starting at off into p
@@ -68,7 +67,7 @@ func (r *ring) peek(off int, p []byte) int {
 	return len(p)
 }
 
-// queued data at off as at most two slices of the buffer itself
+// n bytes at off as at most two slices of the buffer itself
 func (r *ring) view(off, n int) (a, b []byte) {
 	i := r.index(off)
 	if i+n <= len(r.buf) {

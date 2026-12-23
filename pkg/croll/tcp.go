@@ -39,6 +39,11 @@ type TCPConn struct {
 	next   *TCPConn // writer queue, under Stack.qmu
 	queued bool
 
+	// held while an application copies out of rcv or into snd, which happens
+	// outside mu so that acks and segments do not wait for it. taken first
+	rmu, wmu sync.Mutex
+	filling  bool // a Write is copying into snd past its end
+
 	mu      sync.Mutex
 	state   state
 	err     error // why the connection broke; nil after an orderly end
@@ -135,43 +140,53 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 		if c.rdl.expired() {
 			return 0, c.opError("read", os.ErrDeadlineExceeded)
 		}
-		c.mu.Lock()
-		switch {
-		case c.closed:
-			c.mu.Unlock()
-			signal(c.rsig)
-			return 0, c.opError("read", net.ErrClosed)
-		case c.readClosed:
-			c.mu.Unlock()
-			signal(c.rsig)
-			return 0, io.EOF
-		case c.rcv.n > 0:
-			n := c.rcv.peek(0, p)
-			c.rcv.consume(n)
-			if c.rcv.n > 0 {
-				signal(c.rsig)
-			}
-			c.openWindow()
-			c.mu.Unlock()
-			return n, nil
-		case c.err != nil || c.eof || c.state == stateClosed:
-			err := c.err
-			c.mu.Unlock()
-			signal(c.rsig) // for other readers
-			if err == nil {
-				return 0, io.EOF
-			}
-			return 0, c.opError("read", err)
-		}
-		c.mu.Unlock()
-		if len(p) == 0 {
-			return 0, nil
+		if n, err, done := c.take(p); done {
+			return n, err
 		}
 		select {
 		case <-c.rsig:
 		case <-c.rdl.wait():
 		}
 	}
+}
+
+// one attempt to read; not done means there is nothing yet
+func (c *TCPConn) take(p []byte) (n int, err error, done bool) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.closed:
+		signal(c.rsig)
+		return 0, c.opError("read", net.ErrClosed), true
+	case c.readClosed:
+		signal(c.rsig)
+		return 0, io.EOF, true
+	case c.rcv.n > 0 && len(p) > 0:
+		n = min(len(p), c.rcv.n)
+		a, b := c.rcv.view(0, n)
+		at := c.rcv.gone
+		c.mu.Unlock()
+		copy(p[copy(p, a):], b)
+		c.mu.Lock()
+		// the connection may have broken or stopped reading meanwhile
+		if c.rcv.gone == at && c.rcv.n >= n {
+			c.rcv.consume(n)
+		}
+		if c.rcv.n > 0 {
+			signal(c.rsig)
+		}
+		c.openWindow()
+		return n, nil, true
+	case c.rcv.n == 0 && (c.err != nil || c.eof || c.state == stateClosed):
+		signal(c.rsig) // for other readers
+		if c.err == nil {
+			return 0, io.EOF, true
+		}
+		return 0, c.opError("read", c.err), true
+	}
+	return 0, nil, len(p) == 0
 }
 
 // tells the peer about a window that reading has opened again
@@ -188,50 +203,80 @@ func (c *TCPConn) openWindow() {
 	}
 }
 
+// the most copied into the send buffer before the writer gets to see it
+const writeChunk = 64 << 10
+
 func (c *TCPConn) Write(p []byte) (int, error) {
 	total := 0
 	for {
 		if c.wdl.expired() {
 			return total, c.opError("write", os.ErrDeadlineExceeded)
 		}
-		c.mu.Lock()
-		var err error
-		switch {
-		case c.closed:
-			err = net.ErrClosed
-		case c.err != nil:
-			err = c.err
-		case c.finQueued || c.state == stateClosed:
-			err = syscall.EPIPE
-		}
+		n, err := c.put(p)
+		p, total = p[n:], total+n
 		if err != nil {
-			c.mu.Unlock()
-			signal(c.wsig)
 			return total, c.opError("write", err)
 		}
-		c.blocked.Store(true)
-		n := c.snd.write(p[:min(len(p), c.writable())])
-		c.watchIdle()
-		p, total = p[n:], total+n
-		if n > 0 {
-			c.s.push(c)
-		}
-		room := c.writable() > 0
 		if len(p) == 0 {
-			c.blocked.Store(false)
-		}
-		c.mu.Unlock()
-		if len(p) == 0 {
-			if room {
-				signal(c.wsig)
-			}
 			return total, nil
+		}
+		if n > 0 {
+			continue
 		}
 		select {
 		case <-c.wsig:
 		case <-c.wdl.wait():
 		}
 	}
+}
+
+// queues the start of p; 0 means there is no room
+func (c *TCPConn) put(p []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.unwritable(); err != nil {
+		signal(c.wsig)
+		return 0, err
+	}
+	c.blocked.Store(true)
+	n := min(len(p), c.writable(), writeChunk)
+	if n > 0 {
+		a, b := c.snd.space(n)
+		c.filling = true
+		c.mu.Unlock()
+		copy(b, p[copy(a, p[:n]):n])
+		c.mu.Lock()
+		c.filling = false
+		// a fin queued meanwhile has taken the place of these bytes
+		if err := c.unwritable(); err != nil {
+			signal(c.wsig)
+			return 0, err
+		}
+		c.snd.n += n
+		c.watchIdle()
+		c.s.push(c)
+	}
+	if n == len(p) {
+		c.blocked.Store(false)
+		if c.writable() > 0 {
+			signal(c.wsig) // for other writers
+		}
+	}
+	return n, nil
+}
+
+func (c *TCPConn) unwritable() error {
+	switch {
+	case c.closed:
+		return net.ErrClosed
+	case c.err != nil:
+		return c.err
+	case c.finQueued || c.state == stateClosed:
+		return syscall.EPIPE
+	}
+	return nil
 }
 
 // room in the send buffer that a segment on its way out does not hold

@@ -527,7 +527,7 @@ func (c *TCPConn) watchIdle() {
 
 // drops buffers that are empty
 func (c *TCPConn) release() {
-	if c.snd.n == 0 {
+	if c.snd.n == 0 && !c.filling {
 		c.snd.buf, c.snd.head = nil, 0
 	}
 	if c.rcv.n == 0 && len(c.ooo) == 0 {

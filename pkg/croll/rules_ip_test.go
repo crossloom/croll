@@ -314,7 +314,7 @@ func TestDataPathDoesNotAllocate(t *testing.T) {
 		c.rcv.consume(c.rcv.n)
 		c.snd.n, c.sndNxt, c.sndMax = mss, c.sndUna, c.sndUna
 		c.mu.Unlock()
-		if n, _, _ := c.output(buf, &parts); n == 0 {
+		if n, _ := c.output(buf, &parts); n == 0 {
 			t.Fatal("no output")
 		}
 	}); n != 0 {

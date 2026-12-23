@@ -152,3 +152,15 @@ func FuzzInput(f *testing.F) {
 		s.input(b)
 	})
 }
+
+// appends as much of p as fits, the way Write does
+func (r *ring) write(p []byte) int {
+	n := min(len(p), r.free())
+	if n == 0 {
+		return 0
+	}
+	a, b := r.space(n)
+	copy(b, p[copy(a, p[:n]):n])
+	r.n += n
+	return n
+}

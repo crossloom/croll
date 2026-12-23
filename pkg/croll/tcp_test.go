@@ -416,3 +416,76 @@ func TestUDP(t *testing.T) {
 		t.Fatalf("flow %v", replies.Flow())
 	}
 }
+
+// bytes are copied into the send buffer outside the connection's lock. whatever
+// a Write reports as taken arrives, whole and in order, even when the end of
+// the stream is declared in the middle of it
+func TestCloseWriteDuringWrite(t *testing.T) {
+	accepted := make(chan *TCPConn, 1)
+	client, _ := pair(t, chaos{}, 1500, func(c *Config) {
+		c.TCP = func(r *TCPRequest) {
+			if c, err := r.Accept(); err == nil {
+				accepted <- c
+			}
+		}
+	})
+	data := random(1 << 20)
+	for i := range 200 {
+		c, err := client.Dial(context.Background(), from4, to4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := <-accepted
+		taken := make(chan int)
+		go func() {
+			n, _ := c.Write(data)
+			taken <- n
+		}()
+		go func() {
+			time.Sleep(time.Duration(i) * 5 * time.Microsecond)
+			c.CloseWrite()
+		}()
+		got, err := io.ReadAll(io.LimitReader(s, 2<<20))
+		if n := <-taken; err != nil || !bytes.Equal(got, data[:n]) {
+			t.Fatalf("round %d: %d bytes taken, %d arrived, %v", i, n, len(got), err)
+		}
+		c.Close()
+		s.Close()
+	}
+}
+
+// the same for reading: a Read cut short by CloseRead or Close returns bytes of
+// the stream or an error, never something else
+func TestCloseDuringRead(t *testing.T) {
+	accepted := make(chan *TCPConn, 1)
+	client, _ := pair(t, chaos{}, 1500, func(c *Config) {
+		c.TCP = func(r *TCPRequest) {
+			if c, err := r.Accept(); err == nil {
+				accepted <- c
+			}
+		}
+	})
+	data := random(1 << 20)
+	for i := range 200 {
+		c, err := client.Dial(context.Background(), from4, to4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := <-accepted
+		go c.Write(data)
+		go func() {
+			time.Sleep(time.Duration(i) * 5 * time.Microsecond)
+			if i%2 == 0 {
+				s.CloseRead()
+			} else {
+				s.Close()
+			}
+		}()
+		got, _ := io.ReadAll(io.LimitReader(s, 2<<20))
+		if !bytes.HasPrefix(data, got) {
+			t.Fatalf("round %d: %d bytes that were not sent", i, len(got))
+		}
+		c.Close()
+		s.Close()
+	}
+}

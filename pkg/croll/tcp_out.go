@@ -6,17 +6,17 @@ import "time"
 const maxPacket = 1<<16 - 1
 
 // builds the next segment of this connection into buf. 0 means there is
-// nothing to send
-func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload, bool) {
+// nothing to send, an offload without headers a finished packet
+func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload) {
 	*parts = [3][]byte{}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch c.state {
 	case stateClosed, statePending:
-		return 0, Offload{}, false
+		return 0, Offload{}
 	case stateSynSent, stateSynRcvd:
 		if !c.needSyn {
-			return 0, Offload{}, false
+			return 0, Offload{}
 		}
 		return c.outputSyn(buf)
 	}
@@ -35,7 +35,7 @@ func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload, bool) {
 	case c.ackNow:
 		sq = c.ackSeq()
 	default:
-		return 0, Offload{}, false
+		return 0, Offload{}
 	}
 	c.sendProbe = false
 	if fin {
@@ -44,7 +44,7 @@ func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload, bool) {
 	if length > 0 && sq+seq(length) == c.sndUna+seq(c.snd.n) {
 		flags |= flagPSH
 	}
-	n, off, offload := c.build(buf, parts, flags, sq, length, now)
+	n, off := c.build(buf, parts, flags, sq, length, now)
 	if ok {
 		if probe {
 			c.rtoAt = 0 // the timer starts over from a probe, rfc 8985 7.3
@@ -54,7 +54,7 @@ func (c *TCPConn) output(buf []byte, parts *[3][]byte) (int, Offload, bool) {
 	// more may be waiting; the queue gives other connections their turn
 	c.s.push(c)
 	c.arm()
-	return n, off, offload
+	return n, off
 }
 
 // the sequence number of a segment without data. sndNxt will not do: a timeout
@@ -243,7 +243,7 @@ func (c *TCPConn) armTail(now int64) {
 
 func (c *TCPConn) tsNow(now int64) uint32 { return uint32(now/int64(time.Millisecond)) + c.s.secret }
 
-func (c *TCPConn) outputSyn(buf []byte) (int, Offload, bool) {
+func (c *TCPConn) outputSyn(buf []byte) (int, Offload) {
 	c.needSyn = false
 	now := c.s.now()
 	var flags uint8 = flagSYN
@@ -304,7 +304,7 @@ func (c *TCPConn) outputSyn(buf []byte) (int, Offload, bool) {
 		c.rtoAt = now + c.rto
 	}
 	c.arm()
-	return ipl + l, Offload{}, false
+	return ipl + l, Offload{}
 }
 
 func putTCP(b []byte, src, dst uint16, sq, ack seq, hdr int, flags uint8, wnd uint16) {
@@ -329,7 +329,7 @@ func (c *TCPConn) window() uint16 {
 // writes a segment with an ack; length bytes of payload come from the send
 // buffer at sq. with offload the payload is not copied: parts points into the
 // buffer, which stays pinned until unpin
-func (c *TCPConn) build(buf []byte, parts *[3][]byte, flags uint8, sq seq, length int, now int64) (int, Offload, bool) {
+func (c *TCPConn) build(buf []byte, parts *[3][]byte, flags uint8, sq seq, length int, now int64) (int, Offload) {
 	src, dst := c.key.Dst, c.key.Src
 	ipl := ipHeaderLen(src.Addr())
 	t := buf[ipl:]
@@ -364,7 +364,7 @@ func (c *TCPConn) build(buf []byte, parts *[3][]byte, flags uint8, sq seq, lengt
 	acc := pseudo(src.Addr(), dst.Addr(), protoTCP, l)
 	if c.s.off == nil {
 		be.PutUint16(t[16:], checksum(t[:l], acc))
-		return ipl + l, Offload{}, false
+		return ipl + l, Offload{}
 	}
 	be.PutUint16(t[16:], fold(acc))
 	parts[0] = buf[:ipl+tcpLen+n]
@@ -377,7 +377,7 @@ func (c *TCPConn) build(buf []byte, parts *[3][]byte, flags uint8, sq seq, lengt
 	if length > c.mss {
 		off.MSS = uint16(c.mss)
 	}
-	return ipl + l, off, true
+	return ipl + l, off
 }
 
 // the block with the newest data goes first, rfc 2018 4

@@ -211,12 +211,22 @@ func (s *Stack) read() {
 	}
 }
 
+// packets built before any of them is written, to a device without offload.
+// written back to back they find the receiver still awake, and waking it is the
+// larger part of a write
+const burst = 16
+
 // the only sender of tcp segments: it takes one segment at a time from each
 // connection in turn, so a slow device holds the senders back and nothing is
-// queued or dropped on the way out
+// dropped on the way out
 func (s *Stack) write() {
 	defer close(s.flushed)
-	buf := make([]byte, 1<<16+128)
+	slot, slots := 1<<16+128, 1
+	if s.off == nil {
+		slot, slots = int(s.cfg.MTU), burst
+	}
+	buf := make([]byte, slot*slots)
+	var lens [burst]int
 	var parts [3][]byte
 	for {
 		select {
@@ -246,25 +256,45 @@ func (s *Stack) write() {
 			}
 			continue
 		}
-		n, off, offload := c.output(buf, &parts)
-		if n == 0 {
+		if s.off != nil {
+			if n, off := c.output(buf, &parts); n > 0 {
+				s.send(c, buf[:n], &parts, off)
+			}
 			continue
 		}
+		k := 0
+		for ; c != nil; c = s.pop() {
+			if n, _ := c.output(buf[k*slot:(k+1)*slot], &parts); n > 0 {
+				lens[k] = n
+				if k++; k == slots {
+					break
+				}
+			}
+		}
 		s.txMu.Lock()
-		switch {
-		case !offload:
-			s.dev.WritePacket(buf[:n])
-		case len(parts[1]) == 0:
-			s.off.WriteOffload(parts[:1], off)
-		case len(parts[2]) == 0:
-			s.off.WriteOffload(parts[:2], off)
-		default:
-			s.off.WriteOffload(parts[:], off)
+		for i, n := range lens[:k] {
+			s.dev.WritePacket(buf[i*slot:][:n])
 		}
 		s.txMu.Unlock()
-		if len(parts[1]) > 0 {
-			c.unpin()
-		}
+	}
+}
+
+// writes one segment to a device with offload
+func (s *Stack) send(c *TCPConn, pkt []byte, parts *[3][]byte, off Offload) {
+	s.txMu.Lock()
+	switch {
+	case off.Headers == 0:
+		s.dev.WritePacket(pkt)
+	case len(parts[1]) == 0:
+		s.off.WriteOffload(parts[:1], off)
+	case len(parts[2]) == 0:
+		s.off.WriteOffload(parts[:2], off)
+	default:
+		s.off.WriteOffload(parts[:], off)
+	}
+	s.txMu.Unlock()
+	if len(parts[1]) > 0 {
+		c.unpin()
 	}
 }
 
