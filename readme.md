@@ -46,6 +46,7 @@ stack, err := croll.New(dev, croll.Config{
 - [x] faster download on a single connection
 - [x] ecn, path mtu discovery
 - [ ] port to bsd, illumos, [haiku](https://github.com/haikuports/haikuports/blob/master/dev-lang/golang/golang-1.27.5.recipe)
+- [x] add to [crossloom](https://github.com/crossloom/crossloom) as an alternative to gvisor
 - [ ] replace gvisor in crossloom
 
 ## license
